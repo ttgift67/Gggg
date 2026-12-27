@@ -49,7 +49,7 @@ def save_db():
 
 @bot.message_handler(commands=["id"])
 def my_id(message):
-    bot.send_message(message.chat.id, f"Ваш ID: {message.from_user.id}")
+    bot.send_message(message.chat.id, f"Ваш ID: {message.from_user.id}\nID этого чата: {message.chat.id}")
 
 
 def log(who, text):
@@ -60,6 +60,17 @@ def log(who, text):
 
 def line(p):
     return f"@{p['name']}: {p['bal']} ⭐, предметов {p['items']} на {p['value']} ⭐"
+
+
+LOG_CHAT_ID = os.environ.get("LOG_CHAT_ID", "")
+DROP_MIN = int(os.environ.get("DROP_MIN", "0"))  # присылать дропы не дешевле этой цены
+
+
+def announce(text):
+    try:
+        bot.send_message(LOG_CHAT_ID, text)
+    except Exception as e:
+        print("Не удалось отправить в чат:", type(e).__name__)
 
 
 def check_user(init_data):
@@ -95,6 +106,14 @@ def handle(path, body):
                         "items": int(body.get("items", 0)), "value": int(body.get("value", 0))}
         for text in list(body.get("log", []))[:20]:
             log("@" + who, text)
+        lines = []
+        for drop in list(body.get("drops", []))[:10]:
+            name, price = str(drop[0])[:40], int(drop[1])
+            if price >= DROP_MIN:
+                lines.append(f"🎁 {name} — {price} ⭐")
+        if lines and LOG_CHAT_ID:
+            text = f"@{who} выбил:\n" + "\n".join(lines)
+            threading.Thread(target=announce, args=(text,), daemon=True).start()
         save_db()
         return {"ok": True}
 
