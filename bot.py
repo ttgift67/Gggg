@@ -46,15 +46,17 @@ def log(text):
 
 
 def check_user(init_data):
-    data = dict(parse_qsl(init_data))
+    if not init_data:
+        return "нет данных входа (initData пустой)"
+    data = dict(parse_qsl(init_data, keep_blank_values=True))
     sign = data.pop("hash", "")
     text = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
     key = hmac.new(b"WebAppData", bot.token.encode(), hashlib.sha256).digest()
     good = hmac.new(key, text.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(good.encode(), sign.encode()):
-        return None
+        return "подпись не совпала, поля: " + ", ".join(sorted(data))
     if time.time() - int(data.get("auth_date", 0)) > 86400:
-        return None
+        return "вход устарел, откройте приложение заново"
     return json.loads(data["user"])
 
 
@@ -170,8 +172,9 @@ class Health(BaseHTTPRequestHandler):
                 return self.reply({"ok": False}, 400)
             b = json.loads(self.rfile.read(size))
             tg = check_user(b.get("initData", ""))
-            if not tg:
-                return self.reply({"ok": False, "error": "Откройте через бота"}, 403)
+            if isinstance(tg, str):
+                print("Вход отклонён:", tg)
+                return self.reply({"ok": False, "error": "Вход отклонён: " + tg}, 403)
             with LOCK:
                 result, message = self.route(self.path, tg, b)
                 save()
