@@ -25,7 +25,7 @@ def start(message):
     menu.add(InlineKeyboardButton("🚀 Открыть", web_app=WebAppInfo(WEBAPP_URL)))
     bot.send_message(
         message.chat.id,
-        "🌌 Galaxy Cases\n\nОткрывай кейсы, делай апгрейды и играй!",
+        "🌌 Gelaxy Drop\n\nОткрывай кейсы, делай апгрейды и играй!",
         reply_markup=menu,
     )
 
