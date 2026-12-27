@@ -19,227 +19,210 @@ bot = telebot.TeleBot(os.environ["BOT_TOKEN"])
 WEBAPP_URL = os.environ["WEBAPP_URL"]
 
 
+CHAT_ID = os.environ.get("CHAT_ID")
+OWNER = "oihelp"  # владелец
+ADMINS = {a.strip().lstrip("@").lower() for a in os.environ.get("ADMINS", "").split(",") if a.strip()} | {OWNER}
+DB_PATH = os.environ.get("DB_PATH", "db.json")
+LOCK = threading.RLock()
+try:
+    with open(DB_PATH, encoding="utf-8") as f:
+        DB = json.load(f)
+except FileNotFoundError:
+    DB = {"users": {}, "promos": {}, "admins": [], "log": [], "min": 500, "full": 0, "bal": 0}
+
+
+def save():
+    with open(DB_PATH + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(DB, f, ensure_ascii=False)
+    os.replace(DB_PATH + ".tmp", DB_PATH)
+
+
+def player(name):
+    return DB["users"].setdefault(name, {"id": 0, "bal": 0, "inv": [], "add": 0, "ban": False, "seen": 0, "full": 0, "be": 0})
+
+
+def log(text):
+    DB["log"] = (DB["log"] + [time.strftime("%d.%m %H:%M ") + text])[-200:]
+
+
+def check_user(init_data):
+    data = dict(parse_qsl(init_data))
+    sign = data.pop("hash", "")
+    text = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+    key = hmac.new(b"WebAppData", bot.token.encode(), hashlib.sha256).digest()
+    good = hmac.new(key, text.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(good.encode(), sign.encode()):
+        return None
+    if time.time() - int(data.get("auth_date", 0)) > 86400:
+        return None
+    return json.loads(data["user"])
+
+
+def broadcast(ids, text):
+    for i in ids:
+        try:
+            bot.send_message(i, text)
+        except Exception:
+            pass
+        time.sleep(0.05)
+
+
+def admin(cmd, b):
+    name = str(b.get("username", "")).strip().lstrip("@").lower()
+    users = DB["users"]
+    if cmd in ("player", "give", "ban", "unban") and name not in users:
+        return "Игрок не найден"
+    if cmd == "players":
+        return "\n".join(f"@{n}: {u['bal']} ⭐" for n, u in users.items()) or "Пусто"
+    if cmd == "player":
+        u = users[name]
+        items = ", ".join(f"{n} ({p})" for n, p in u["inv"]) or "пусто"
+        return f"@{name}: {u['bal']} ⭐{' 🚫 бан' if u['ban'] else ''}\nИнвентарь: {items}"
+    if cmd == "give":
+        users[name]["add"] += int(b["amount"])
+        return "Готово, игрок получит при открытой игре"
+    if cmd in ("ban", "unban"):
+        users[name]["ban"] = cmd == "ban"
+        return "Готово"
+    if cmd == "stats":
+        day = sum(time.time() - u["seen"] < 86400 for u in users.values())
+        top = sorted(users.items(), key=lambda x: -x[1]["bal"])[:10]
+        return f"Игроков: {len(users)}\nЗа 24 часа: {day}\nТоп:\n" + "\n".join(f"@{n}: {u['bal']}" for n, u in top)
+    if cmd == "promo":
+        code, amount, uses = str(b["code"]).strip().upper(), int(b["amount"]), int(b["uses"])
+        if not code or amount <= 0 or uses <= 0:
+            return "Проверьте поля"
+        DB["promos"][code] = {"amount": amount, "uses": uses, "used": []}
+        return "Промокод создан"
+    if cmd == "promos":
+        return "\n".join(f"{c}: {p['amount']} ⭐, {len(p['used'])}/{p['uses']}" for c, p in DB["promos"].items()) or "Нет"
+    if cmd == "delpromo":
+        return "Удалён" if DB["promos"].pop(b.get("code"), None) else "Не найден"
+    if cmd == "log":
+        return "\n".join(DB["log"][-30:]) or "Пусто"
+    if cmd == "minprize":
+        DB["min"] = max(0, int(b["amount"]))
+        return "Сообщения выключены" if not DB["min"] else f"Минимум: {DB['min']} ⭐"
+    if cmd == "broadcast":
+        text = str(b.get("text", "")).strip()[:4000]
+        if not text:
+            return "Пустой текст"
+        ids = [u["id"] for u in users.values() if u["id"]]
+        threading.Thread(target=broadcast, args=(ids, text), daemon=True).start()
+        return f"Отправляю: {len(ids)}"
+    if cmd in ("addadmin", "deladmin") and name:
+        DB["admins"] = [a for a in DB["admins"] if a != name] + ([name] if cmd == "addadmin" else [])
+        return "Готово (админы из ADMINS не удаляются)"
+    if cmd == "reset":
+        now, full = int(time.time()), b.get("mode") == "all"
+        if name and name not in users:
+            return "Игрок не найден"
+        target = users[name] if name else DB
+        target["full" if full else "be"if name else "bal"] = now
+        for u in [users[name]] if name else users.values():
+            u.update(bal=0, add=0)
+            if full:
+                u["inv"] = []
+        return "Готово"
+    return "Неизвестная команда"
+
+
 @bot.message_handler(commands=["start"])
 def start(message):
+    u = message.from_user
+    with LOCK:
+        player((u.username or str(u.id)).lower())["id"] = u.id
+        save()
     menu = InlineKeyboardMarkup()
     menu.add(InlineKeyboardButton("🚀 Открыть", web_app=WebAppInfo(WEBAPP_URL)))
     bot.send_message(
         message.chat.id,
-        "🌌 Gelaxy Drop\n\nОткрывай кейсы, делай апгрейды и играй!",
+        "🌌 Galaxy Cases\n\nОткрывай кейсы, делай апгрейды и играй!",
         reply_markup=menu,
     )
 
 
-ADMIN_ID = os.environ.get("ADMIN_ID", "")
-# владельцы по юзернейму, через запятую, без @
-OWNERS = {x.strip().lstrip("@").lower() for x in os.environ.get("ADMIN_USERNAME", "").split(",") if x.strip()}
-DB_FILE = "data.json"
-lock = threading.Lock()
-try:
-    with open(DB_FILE, encoding="utf-8") as f:
-        db = json.load(f)
-except (OSError, ValueError):
-    db = {"promos": {}, "full": 0, "bal": 0, "users": {}}
-
-
-def save_db():
-    with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(db, f)
-
-
-@bot.message_handler(commands=["id"])
-def my_id(message):
-    bot.send_message(message.chat.id, f"Ваш ID: {message.from_user.id}\nID этого чата: {message.chat.id}")
-
-
-def log(who, text):
-    stamp = time.strftime("%d.%m %H:%M", time.gmtime(time.time() + 5 * 3600))
-    db.setdefault("log", []).append(f"{stamp} {who}: {str(text)[:80]}")
-    del db["log"][:-200]
-
-
-def line(p):
-    return f"@{p['name']}: {p['bal']} ⭐, предметов {p['items']} на {p['value']} ⭐"
-
-
-LOG_CHAT_ID = os.environ.get("LOG_CHAT_ID", "")
-DROP_MIN = int(os.environ.get("DROP_MIN", "0"))  # присылать дропы не дешевле этой цены
-
-
-def announce(text):
-    try:
-        bot.send_message(LOG_CHAT_ID, text)
-    except Exception as e:
-        print("Не удалось отправить в чат:", type(e).__name__)
-
-
-def check_user(init_data):
-    """Проверяет подпись initData и возвращает пользователя или None."""
-    try:
-        data = dict(parse_qsl(init_data, keep_blank_values=True))
-        received = data.pop("hash")
-        check = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
-        secret = hmac.new(b"WebAppData", os.environ["BOT_TOKEN"].encode(), hashlib.sha256).digest()
-        expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, received):
-            return None
-        if time.time() - int(data["auth_date"]) > 86400:
-            return None
-        return json.loads(data["user"])
-    except (KeyError, ValueError, TypeError):
-        return None
-
-
-def handle(path, body):
-    user = check_user(body.get("initData", ""))
-    if not user:
-        return {"ok": False, "error": "Откройте приложение заново через бота"}
-    uid = str(user["id"])
-    who = (user.get("username") or uid).lower()
-    owner = uid == ADMIN_ID or who in OWNERS
-    admins = db.setdefault("admins", [])
-    admin = owner or who in admins
-    players = db.setdefault("players", {})
-
-    if path == "/api/state":
-        players[uid] = {"name": who, "bal": int(body.get("bal", 0)),
-                        "items": int(body.get("items", 0)), "value": int(body.get("value", 0))}
-        for text in list(body.get("log", []))[:20]:
-            log("@" + who, text)
-        lines = []
-        for drop in list(body.get("drops", []))[:10]:
-            name, price = str(drop[0])[:40], int(drop[1])
-            if price >= DROP_MIN:
-                lines.append(f"🎁 {name} — {price} ⭐")
-        if lines and LOG_CHAT_ID:
-            text = f"@{who} выбил:\n" + "\n".join(lines)
-            threading.Thread(target=announce, args=(text,), daemon=True).start()
-        save_db()
-        return {"ok": True}
-
-    if path == "/api/me":
-        return {"ok": True, "admin": admin}
-
-    if path == "/api/promo":
-        p = db["promos"].get(str(body.get("code", "")))
-        if not p:
-            return {"ok": False, "error": "Нет такого промокода"}
-        if uid in p["used"]:
-            return {"ok": False, "error": "Вы уже активировали этот код"}
-        if len(p["used"]) >= p["uses"]:
-            return {"ok": False, "error": "Активации закончились"}
-        p["used"].append(uid)
-        log("@" + who, f"активировал {body['code']} (+{p['amount']})")
-        save_db()
-        return {"ok": True, "amount": p["amount"]}
-
-    if not admin:
-        return {"ok": False, "error": "Только для админа"}
-
-    if path in ("/api/admin/addadmin", "/api/admin/deladmin"):
-        if not owner:
-            return {"ok": False, "error": "Это может только владелец"}
-        name = str(body.get("username", "")).strip().lstrip("@").lower()
-        if not name:
-            return {"ok": False, "error": "Введите юзернейм"}
-        if name in admins:
-            admins.remove(name)
-        if path.endswith("addadmin"):
-            admins.append(name)
-        log("Админ", f"{'добавил' if path.endswith('addadmin') else 'убрал'} админа @{name}")
-        save_db()
-        return {"ok": True, "text": "Админы: " + (", ".join("@" + a for a in admins) or "нет")}
-
-    if path == "/api/admin/players":
-        top = sorted(players.values(), key=lambda p: -p["bal"])
-        text = "\n".join(line(p) for p in top[:50])
-        return {"ok": True, "text": f"Игроков: {len(top)}\n{text}"}
-
-    if path == "/api/admin/player":
-        name = str(body.get("username", "")).lower()
-        found = [line(p) for p in players.values() if p["name"] == name]
-        return {"ok": True, "text": "\n".join(found) or "Игрок ещё не заходил"}
-
-    if path == "/api/admin/promos":
-        text = "\n".join(
-            f"{c}: {p['amount']} ⭐, осталось {p['uses'] - len(p['used'])} из {p['uses']}"
-            for c, p in db["promos"].items())
-        return {"ok": True, "text": text or "Промокодов нет"}
-
-    if path == "/api/admin/delpromo":
-        if not db["promos"].pop(str(body.get("code", "")), None):
-            return {"ok": False, "error": "Нет такого промокода"}
-        log("Админ", f"удалил промо {body['code']}")
-        save_db()
-        return {"ok": True, "text": "Промокод удалён"}
-
-    if path == "/api/admin/log":
-        return {"ok": True, "text": "\n".join(db.get("log", [])[:-41:-1]) or "Пока пусто"}
-
-    if path == "/api/admin/promo":
-        code = str(body.get("code", "")).strip().upper()
-        amount, uses = int(body.get("amount", 0)), int(body.get("uses", 0))
-        if not code or amount < 1 or uses < 1:
-            return {"ok": False, "error": "Заполните название, сумму и активации"}
-        if code in db["promos"]:
-            return {"ok": False, "error": "Такой код уже есть"}
-        db["promos"][code] = {"amount": amount, "uses": uses, "used": []}
-        log("Админ", f"создал промо {code}")
-        save_db()
-        return {"ok": True}
-
-    if path == "/api/admin/reset":
-        now = int(time.time())
-        log("Админ", f"обнуление {body.get('mode')} {body.get('username') or 'всем'}")
-        name = str(body.get("username") or "").lower()
-        key = "full" if body.get("mode") == "all" else "bal"
-        if name:
-            db["users"][name] = now
-        else:
-            db[key] = now
-        save_db()
-        return {"ok": True}
-
-    return {"ok": False, "error": "Неизвестный запрос"}
-
-
-class Api(BaseHTTPRequestHandler):
-    def reply(self, data):
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+class Health(BaseHTTPRequestHandler):
+    def reply(self, data=None, code=200):
+        self.send_response(code)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps(data).encode())
+        if data is not None:
+            self.wfile.write(json.dumps(data).encode())
 
     def do_OPTIONS(self):
-        self.reply({})
+        self.reply(code=204)
 
     def do_GET(self):
         url = urlparse(self.path)
-        if url.path == "/api/epoch":
-            name = parse_qs(url.query).get("u", [""])[0].lower()
-            with lock:
-                full = max(db["full"], db["users"].get(name, 0))
-                self.reply({"full": full, "bal": db["bal"]})
-        else:
-            self.reply({"ok": True})
+        if url.path != "/api/epoch":
+            return self.reply({"ok": True})
+        name = parse_qs(url.query).get("u", [""])[0]
+        u = DB["users"].get(name, {})
+        self.reply({"full": max(DB["full"], u.get("full", 0)), "bal": max(DB["bal"], u.get("be", 0))})
 
     def do_POST(self):
         try:
             size = int(self.headers.get("Content-Length", 0))
-            if size > 10000:
-                raise ValueError
-            body = json.loads(self.rfile.read(size))
-            with lock:
-                result = handle(self.path, body)
-        except (ValueError, TypeError, AttributeError):
-            result = {"ok": False, "error": "Неверный запрос"}
-        self.reply(result)
+            if not 0 < size <= 200000:
+                return self.reply({"ok": False}, 400)
+            b = json.loads(self.rfile.read(size))
+            tg = check_user(b.get("initData", ""))
+            if not tg:
+                return self.reply({"ok": False, "error": "Откройте через бота"}, 403)
+            with LOCK:
+                result, message = self.route(self.path, tg, b)
+                save()
+            if message and CHAT_ID:
+                bot.send_message(CHAT_ID, message)
+            self.reply(result)
+        except Exception as e:
+            print("Ошибка API:", type(e).__name__)
+            self.reply({"ok": False, "error": "Ошибка сервера"}, 500)
+
+    def route(self, path, tg, b):
+        name = (tg.get("username") or str(tg["id"])).lower()
+        u = player(name)
+        u.update(id=tg["id"], seen=int(time.time()))
+        is_admin = bool(tg.get("username")) and name in ADMINS | set(DB["admins"])
+        if path.startswith("/api/admin/"):
+            if not is_admin:
+                return {"ok": False, "error": "Нет доступа"}, None
+            cmd = path.rsplit("/", 1)[1]
+            if cmd in ("addadmin", "deladmin") and name != OWNER:
+                return {"ok": True, "text": "Это может только владелец"}, None
+            text = admin(cmd, b)
+            if cmd not in ("players", "player", "stats", "promos", "log"):
+                log(f"админ @{name}: {cmd}")
+            return {"ok": True, "text": text}, None
+        if path == "/api/me":
+            return {"ok": True, "admin": is_admin}, None
+        if u["ban"]:
+            return {"ok": False, "banned": True, "error": "Вы заблокированы"}, None
+        if path == "/api/pull":
+            add, u["add"] = u["add"], 0
+            u["bal"] = max(0, int(b.get("bal", 0)) + add)
+            u["inv"] = [[str(n)[:40], int(p)] for n, p in b.get("inv", [])[:200]]
+            return {"ok": True, "add": add}, None
+        if path == "/api/promo":
+            p = DB["promos"].get(str(b.get("code", "")).upper())
+            if not p or name in p["used"] or len(p["used"]) >= p["uses"]:
+                return {"ok": False, "error": "Промокод недоступен"}, None
+            p["used"].append(name)
+            log(f"@{name} активировал промокод")
+            return {"ok": True, "amount": p["amount"]}, None
+        if path == "/api/state":
+            for line in b.get("log", [])[:20]:
+                log(f"@{name}: {str(line)[:100]}")
+            wins = [f"🎁 {str(n)[:40]} ({int(p)} ⭐)" for n, p in b.get("drops", [])[:10] if DB["min"] and int(p) >= DB["min"]]
+            return {"ok": True}, f"🎉 @{name} выиграл:\n" + "\n".join(wins) if wins else None
+        return {"ok": False, "error": "Нет такого адреса"}, None
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
-    server = ThreadingHTTPServer(("0.0.0.0", port), Api)
+    server = ThreadingHTTPServer(("0.0.0.0", port), Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     bot.infinity_polling()
